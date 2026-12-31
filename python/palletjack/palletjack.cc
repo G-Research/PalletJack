@@ -20,6 +20,7 @@
 
 #include "parquet_types_palletjack.h"
 
+#include <algorithm>
 #include <iostream>
 #include <chrono>
 #include <memory>
@@ -140,12 +141,12 @@ class ThriftCopier
     }
 
 public:
-    ThriftCopier(const uint8_t *src, size_t size) : src(src),
+    ThriftCopier(const uint8_t *src, size_t size, size_t extra_capacity) : src(src),
                                                     src_end(src + size),
                                                     dst_idx(0),
                                                     mem_buffer(new ThriftBuffer(16))
     {
-        PARQUET_ASSIGN_OR_THROW(dst_buffer, arrow::AllocateResizableBuffer(size));
+        PARQUET_ASSIGN_OR_THROW(dst_buffer, arrow::AllocateResizableBuffer(size + extra_capacity));
         // Protect against CPU and memory bombs
         tproto_factory.setStringSizeLimit(kDefaultThriftStringSizeLimit);
         tproto_factory.setContainerSizeLimit(kDefaultThriftContainerSizeLimit);
@@ -191,6 +192,90 @@ public:
         uint32_t len;
         mem_buffer->getBuffer(&ptr, &len);
         CopyFrom(ptr, len);
+    }
+
+    // RowGroup.sorting_columns refers to columns by position, so it has to follow a column projection.
+    // Copies the fields of a RowGroup which follow its column chunks, rewriting sorting_columns.
+    void CopyRowGroupTail(size_t src_idx, size_t to_copy, const std::vector<uint32_t> &columns)
+    {
+        if (src + src_idx + to_copy > src_end)
+        {
+            throw std::logic_error("Requested reading outside source range when reading a row group!");
+        }
+
+        // The tail starts after field 1 (columns). Thrift encodes field ids as deltas,
+        // so put an empty field with id 1 in front of it to decode the ids correctly.
+        std::vector<uint8_t> tail = {0x11};
+        tail.insert(tail.end(), src + src_idx, src + src_idx + to_copy);
+
+        auto transport = CreateReadOnlyMemoryBuffer(tail.data(), static_cast<uint32_t>(tail.size()));
+        apache::thrift::protocol::TCompactProtocolFactoryT<ThriftBuffer> factory;
+        factory.setStringSizeLimit(kDefaultThriftStringSizeLimit);
+        factory.setContainerSizeLimit(kDefaultThriftContainerSizeLimit);
+        auto reader = factory.getProtocol(transport);
+
+        std::string name;
+        ::apache::thrift::protocol::TType field_type;
+        int16_t field_id = 0;
+        reader->readStructBegin(name);
+        while (true)
+        {
+            reader->readFieldBegin(name, field_type, field_id);
+            if (field_type == ::apache::thrift::protocol::T_STOP)
+                break;
+
+            //> 4: optional list<SortingColumn> sorting_columns
+            if (field_id == 4 && field_type == ::apache::thrift::protocol::T_LIST)
+            {
+                // Offsets within the tail, without the byte put in front of it
+                auto list_begin = tail.size() - transport->available_read() - 1;
+
+                ::apache::thrift::protocol::TType element_type;
+                uint32_t size;
+                reader->readListBegin(element_type, size);
+
+                // The data is sorted by the first column, then by the second one and so on,
+                // so the sort order is only known up to the first column which is not selected.
+                std::vector<palletjack::parquet::SortingColumn> sorting_columns;
+                for (uint32_t i = 0; i < size; i++)
+                {
+                    palletjack::parquet::SortingColumn sorting_column;
+                    sorting_column.read(reader.get());
+                    auto it = std::find(columns.begin(), columns.end(), static_cast<uint32_t>(sorting_column.column_idx));
+                    if (it == columns.end())
+                        break;
+
+                    sorting_column.column_idx = static_cast<int32_t>(it - columns.begin());
+                    sorting_columns.push_back(sorting_column);
+                }
+
+                // Skip the rest of the list
+                for (auto i = sorting_columns.size() + 1; i < size; i++)
+                {
+                    reader->skip(element_type);
+                }
+
+                auto list_end = tail.size() - transport->available_read() - 1;
+
+                CopyFrom(src_idx, list_begin);
+                WriteListBegin(::apache::thrift::protocol::T_STRUCT, sorting_columns.size());
+                for (const auto &sorting_column : sorting_columns)
+                {
+                    mem_buffer->resetBuffer();
+                    sorting_column.write(tproto.get());
+                    uint8_t *ptr;
+                    uint32_t len;
+                    mem_buffer->getBuffer(&ptr, &len);
+                    CopyFrom(ptr, len);
+                }
+                CopyFrom(src_idx + list_end, to_copy - list_end);
+                return;
+            }
+
+            reader->skip(field_type);
+        }
+
+        CopyFrom(src_idx, to_copy);
     }
 
     size_t GetDataSize() { return dst_idx; }
@@ -420,7 +505,9 @@ std::shared_ptr<parquet::FileMetaData> ReadMetadata(const DataHeader &dataHeader
     auto column_chunks_offsets = (uint32_t *)&column_orders_offsets[dataHeader.get_column_orders_offsets_size()];
     auto column_names_ptr = (uint8_t *)&column_chunks_offsets[dataHeader.get_column_chunks_offsets_size()];
     auto src = (uint8_t *)&column_names_ptr[dataHeader.column_names_length];
-    ThriftCopier thriftCopier(src, dataHeader.metadata_length);
+    // A column can move to a higher position, which may take more bytes to encode in sorting_columns
+    auto requested_columns = column_indices.size() + column_names.size();
+    ThriftCopier thriftCopier(src, dataHeader.metadata_length, requested_columns * dataHeader.row_groups * sizeof(uint32_t));
 
     uint32_t index_src = 0;
     size_t toCopy = 0;
@@ -566,7 +653,7 @@ std::shared_ptr<parquet::FileMetaData> ReadMetadata(const DataHeader &dataHeader
 
             index_src = row_group_offset + chunks[dataHeader.columns];
             toCopy = row_groups_offsets[1 + row_group_idx + 1] - index_src;
-            thriftCopier.CopyFrom(index_src, toCopy);
+            thriftCopier.CopyRowGroupTail(index_src, toCopy, columns);
             index_src += toCopy;
         }
         else
