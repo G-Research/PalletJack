@@ -56,6 +56,31 @@ def get_table():
 
 class TestPalletJack(unittest.TestCase):
 
+    def test_sorting_columns_follow_column_selection(self):
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            path = os.path.join(tmpdirname, "my.parquet")
+            table = pa.table({f'column_{i}': [1, 2] for i in range(200)})
+            sorting_columns = [pq.SortingColumn(0), pq.SortingColumn(2, descending=True, nulls_first=True)]
+            pq.write_table(table, path, row_group_size=1, sorting_columns=sorting_columns)
+            index_data = pj.generate_metadata_index(path)
+
+            def read_sorting_columns(column_indices):
+                metadata = pj.read_metadata(index_data=index_data, column_indices=column_indices)
+                return [list(metadata.row_group(rg).sorting_columns) for rg in range(metadata.num_row_groups)]
+
+            first, second = sorting_columns
+            moved = pq.SortingColumn(1, descending=True, nulls_first=True)
+            self.assertEqual(read_sorting_columns([]), [[first, second]] * 2)
+            self.assertEqual(read_sorting_columns([0, 2]), [[first, moved]] * 2)
+            self.assertEqual(read_sorting_columns([2, 0]), [[pq.SortingColumn(1), pq.SortingColumn(0, True, True)]] * 2)
+            # The order is only known up to the first column which is not selected
+            self.assertEqual(read_sorting_columns([0, 1]), [[first]] * 2)
+            self.assertEqual(read_sorting_columns([2]), [[]] * 2)
+            self.assertEqual(read_sorting_columns([1]), [[]] * 2)
+            # Every column selected, and a sorting column moves to a position which takes more bytes to encode
+            self.assertEqual(read_sorting_columns(list(range(199, -1, -1))),
+                             [[pq.SortingColumn(199), pq.SortingColumn(197, True, True)]] * 2)
+
     def test_read_metadata_columns_rows(self):
 
         def validate_reading(parquet_path, index_path, row_groups, column_indices):
